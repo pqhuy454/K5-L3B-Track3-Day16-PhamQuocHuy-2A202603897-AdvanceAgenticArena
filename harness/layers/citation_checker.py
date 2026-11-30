@@ -68,16 +68,41 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+
+        fixed = []
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                fixed.append(claim)  # để critic xử lý
+                continue
+            text = claim["text"]
+            doc = ctx.corpus.get(claim.get("doc_id"))
+            if doc is not None and self._on_one_line(text, doc.body):
+                fixed.append(claim)  # trích dẫn đã đúng
+                continue
+            source = self._find_source(ctx, text)
+            if source is not None:
+                claim = {**claim, "doc_id": source}  # chỉ đổi nguồn, giữ nguyên chữ
+            fixed.append(claim)
+
+        report["claims"] = fixed
+        ids = {
+            c["doc_id"]
+            for c in fixed
+            if isinstance(c, dict) and isinstance(c.get("doc_id"), str)
+        }
+        report["citations"] = sorted(ids)
+        return report
+
+    @staticmethod
+    def _on_one_line(text, body):
+        return any(text in line for line in body.splitlines())
+
+    def _find_source(self, ctx, text):
+        """doc_id của tài liệu đã đọc nguyên vẹn có một dòng chứa `text`."""
+        for doc in ctx.corpus.docs:
+            if doc.body in ctx.observed_text and self._on_one_line(text, doc.body):
+                return doc.doc_id
+        return None

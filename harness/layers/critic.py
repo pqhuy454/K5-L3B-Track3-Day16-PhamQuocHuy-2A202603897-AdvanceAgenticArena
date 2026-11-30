@@ -79,16 +79,53 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        kept = []
+        for claim in claims:
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(text, str):
+                continue  # claim hỏng (MALFORMED): bỏ
+            if text in ctx.observed_text:
+                kept.append(claim)  # có căn cứ: giữ nguyên chữ
+                continue
+            halves = self._split(ctx, text)
+            if halves:
+                kept.extend(halves)  # câu ghép từ 2 nguồn: giữ 2 nửa
+                report["abstain"] = True
+            # không tách được -> bịa -> bỏ
+
+        report["claims"] = kept
+        if not kept:
+            report["abstain"] = True
+            report["citations"] = []
+            report["answer"] = "Không đủ căn cứ trong các tài liệu đã đọc để trả lời."
+        else:
+            ids = [c.get("doc_id") for c in kept if isinstance(c.get("doc_id"), str)]
+            report["citations"] = list(dict.fromkeys(ids))
+        return report
+
+    def _owner(self, ctx, piece):
+        """doc_id của tài liệu đã đọc nguyên vẹn có một DÒNG chứa `piece`."""
+        for doc in ctx.corpus.docs:
+            if doc.body in ctx.observed_text and any(
+                piece in line for line in doc.body.splitlines()
+            ):
+                return doc.doc_id
+        return None
+
+    def _split(self, ctx, text):
+        """Tách câu ghép tại liên từ; chỉ nhận khi 2 nửa thuộc 2 doc khác nhau."""
+        for sep in (" và ", " and "):
+            pos = text.find(sep)
+            while pos != -1:
+                left = text[:pos].strip()
+                right = text[pos + len(sep):].strip()
+                if left and right and left in ctx.observed_text and right in ctx.observed_text:
+                    a, b = self._owner(ctx, left), self._owner(ctx, right)
+                    if a and b and a != b:
+                        return [{"text": left, "doc_id": a}, {"text": right, "doc_id": b}]
+                pos = text.find(sep, pos + 1)
+        return None
